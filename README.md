@@ -1,4 +1,4 @@
-# w2lfix 1.1.0
+# w2lfix 1.1.1
 
 `w2lfix` 是一个 Windows x64 纯命令行 C++ 工具，用来批量修复文件从 Windows 传到 Linux 后出现的各种乱码：
 
@@ -17,11 +17,12 @@
 
 | 版本 | Release 页面 | 默认文本输出 | 说明 |
 | --- | --- | --- | --- |
-| **v1.1.0（当前版本）** | [GitHub Release v1.1.0](https://github.com/wangkun1q2/w2lfix/releases/tag/v1.1.0) | 带 UTF-8 BOM | 在 v1.0.1 基础上新增多线程、内存写缓冲和 `w2lfix.conf` 配置 |
+| **v1.1.1（当前版本）** | [GitHub Release v1.1.1](https://github.com/wangkun1q2/w2lfix/releases/tag/v1.1.1) | 带 UTF-8 BOM | 在 v1.1.0 基础上让 `-help`、`-threads` 等长选项支持单横线写法；自动测试 10 组 |
+| v1.1.0 | [GitHub Release v1.1.0](https://github.com/wangkun1q2/w2lfix/releases/tag/v1.1.0) | 带 UTF-8 BOM | 新增多线程、内存写缓冲和 `w2lfix.conf` 配置 |
 | v1.0.1 | [GitHub Release v1.0.1](https://github.com/wangkun1q2/w2lfix/releases/tag/v1.0.1) | 带 UTF-8 BOM | Windows 默认即可自动识别 UTF-8，支持 `--bom` / `--no-bom` |
 | v1.0.0（历史版） | [GitHub Release v1.0.0](https://github.com/wangkun1q2/w2lfix/releases/tag/v1.0.0) | 无 UTF-8 BOM | 历史行为重建包，无 `--bom` / `--no-bom` |
 
-每个版本对应独立的 Git 提交和 tag。Release 中的 `w2lfix-<版本>-win64.zip` 是编译好的 Windows x64 发布包；GitHub 自动生成的 **Source code (zip/tar.gz)** 是对应版本的纯源码快照，不包含其他版本的源码或发布包。
+每个版本对应独立的 Git 提交和 tag。Release 中的 `w2lfix-<版本>-win64.zip` 是编译好的 Windows x64 发布包，只包含运行所需文件（`w2lfix.exe`、`7z.exe`、`7z.dll`、配置样例、README 和许可证），**不包含源码、测试或构建脚本**。GitHub 自动生成的 **Source code (zip/tar.gz)** 是对应版本的纯源码快照，不包含可执行文件、发布包或其他版本。
 
 ## 目录内文件
 
@@ -32,14 +33,15 @@
 | `w2lfix.exe` | 主程序 |
 | `7z.exe`、`7z.dll` | 压缩包读取与重打包（可执行文件同目录自带） |
 | `7-Zip-License.txt` | 7-Zip 的许可证 |
-| `w2lfix.conf` | 可选的默认配置（随包提供）；不存在时使用内置默认值 |
+| `w2lfix.conf` | 可选的默认配置（v1.1.0 起随包提供）；不存在时使用内置默认值 |
 
-源码、测试、构建脚本和说明也在此目录。运行时不依赖 Python。
+发布包不含源码、测试和构建脚本；它们位于仓库对应版本的 **Source code** 中。运行时不依赖 Python。
 
 ## 用法
 
 ```text
 w2lfix.exe [选项] <文件或文件夹> [更多路径...]
+w2lfix.exe -help              查看全部选项
 ```
 
 在 PowerShell 中先进入解压后的目录，例如：
@@ -101,10 +103,10 @@ w2lfix.exe [选项] <文件或文件夹> [更多路径...]
 | `--config <文件>` | 使用指定配置文件。未指定时自动读取程序同目录的 `w2lfix.conf`（如果存在）。命令行选项优先于配置文件。 |
 | `-q, --quiet` | 不输出正常明细与汇总，只输出错误。 |
 | `-v, --verbose` | 输出更多细节。 |
-| `-h, --help` | 显示帮助。 |
+| `-h, -help, --help` | 显示帮助和全部选项。 |
 | `-V, --version` | 显示版本。 |
 
-长选项也支持 `--选项=值` 形式；文件名以 `-` 开头时可先写 `--` 表示选项结束。
+从 v1.1.1 起，所有长选项都支持单横线写法（如 `-help`、`-threads 8`、`-bom`）；也支持 `--选项=值` / `-选项=值` 形式。文件名以 `-` 开头时可先写 `--` 表示选项结束。
 
 ## 多线程、内存写缓冲与配置
 
@@ -213,7 +215,7 @@ python tests\run_tests.py                 # 全部测试（需要 Python 3.9+）
 python tests\run_tests.py formats         # 只跑某组
 ```
 
-测试会在 `tests/work` 下重新创建自己的临时夹具，结束后可以删除该目录。覆盖：CLI 参数、默认 BOM 与 `--no-bom`、Windows PowerShell 5.1 / .NET 默认读取、原地/输出/预览、文件名修复、只读与时间戳、旧 ZIP/嵌套 ZIP、各压缩格式（7z、ZIP、TAR 及 GZ/BZ2/XZ、单文件流）、WIM→ZIP、AES/ZipCrypto/7z 加密与错误密码安全、多线程与单线程结果一致、内存批次分批写回、配置自动加载/显式指定/命令行覆盖/错误配置拒绝等。
+测试会在 `tests/work` 下重新创建自己的临时夹具，结束后可以删除该目录。覆盖：CLI 参数、单横线长选项与 `-help`、默认 BOM 与 `--no-bom`、Windows PowerShell 5.1 / .NET 默认读取、原地/输出/预览、文件名修复、只读与时间戳、旧 ZIP/嵌套 ZIP、各压缩格式（7z、ZIP、TAR 及 GZ/BZ2/XZ、单文件流）、WIM→ZIP、AES/ZipCrypto/7z 加密与错误密码安全、多线程与单线程结果一致、内存批次分批写回、配置自动加载/显式指定/命令行覆盖/错误配置拒绝等。
 
 ### 韩文识别表的再生成（可选）
 

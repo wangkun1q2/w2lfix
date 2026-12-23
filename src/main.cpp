@@ -11,7 +11,7 @@
 
 namespace {
 
-const wchar_t* kVersionText = L"w2lfix 1.1.0\n";
+const wchar_t* kVersionText = L"w2lfix 1.1.1\n";
 
 bool isLowIntegrityProcess() {
     HANDLE token = nullptr;
@@ -36,10 +36,13 @@ bool isLowIntegrityProcess() {
     return low;
 }
 
-const wchar_t* kHelpText = LR"HELP(w2lfix 1.1.0 — Windows → Linux 文件名与文本乱码修复工具
+const wchar_t* kHelpText = LR"HELP(w2lfix 1.1.1 — Windows → Linux 文件名与文本乱码修复工具
 
 用法:
   w2lfix [选项] <文件或文件夹> [更多路径...]
+  w2lfix -help                 显示本帮助与全部选项
+
+长选项也接受单横线写法：-threads 8 等价于 --threads 8，-help 等价于 --help。
 
 常用选项:
   -p, --password <密码>       压缩包密码（有密码时会保留可保留的加密）
@@ -65,7 +68,7 @@ const wchar_t* kHelpText = LR"HELP(w2lfix 1.1.0 — Windows → Linux 文件名�
                               w2lfix.conf（UTF-8，key = value，# 或 ; 为注释）
   -q, --quiet                 不显示处理明细与汇总，只显示错误
   -v, --verbose               显示更多诊断信息
-  -h, --help                  显示本帮助
+  -h, --help                  显示本帮助；-help 也可用
   -V, --version               显示版本
 
 默认行为:
@@ -111,6 +114,29 @@ std::wstring lowerAscii(const std::wstring& s) {
         if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
     }
     return out;
+}
+
+bool isLongOptionName(const std::wstring& name) {
+    static const wchar_t* const kNames[] = {
+        L"help", L"version", L"dry-run", L"quiet", L"verbose", L"no-name-fix",
+        L"all-archives", L"no-content", L"bom", L"no-bom", L"content",
+        L"password", L"password-file", L"output", L"archive-codepage", L"max-depth",
+        L"config", L"thread-mode", L"threads", L"buffer-memory-mb", L"memory-limit-mb"
+    };
+    for (const wchar_t* candidate : kNames) {
+        if (name == candidate) return true;
+    }
+    return false;
+}
+
+// Long options normally use "--name", but accept "-name" as well.  A single-
+// dash argument that is not a known long option still falls through to the
+// traditional short-option cluster (for example "-nq" or "-oDIR").
+std::wstring normalizeSingleDashLongOption(const std::wstring& raw) {
+    if (raw.size() <= 2 || raw[0] != L'-' || raw[1] == L'-') return raw;
+    size_t eq = raw.find(L'=');
+    std::wstring bare = raw.substr(1, eq == std::wstring::npos ? std::wstring::npos : eq - 1);
+    return isLongOptionName(bare) ? L"-" + raw : raw;
 }
 
 bool parseEncoding(const std::wstring& raw, TextEncoding& result) {
@@ -432,7 +458,7 @@ int wmain(int argc, wchar_t** argv) {
                name == L"--config";
     };
     for (int i = 1; i < argc;) {
-        std::wstring arg = argv[i];
+        std::wstring arg = normalizeSingleDashLongOption(argv[i]);
         if (arg == L"--") break;
         if (arg.size() > 2 && arg[0] == L'-' && arg[1] == L'-') {
             size_t eq = arg.find(L'=');
@@ -513,6 +539,7 @@ int wmain(int argc, wchar_t** argv) {
 
     for (int i = 1; i < argc && parseError.empty(); ++i) {
         std::wstring arg = argv[i];
+        if (!endOptions) arg = normalizeSingleDashLongOption(arg);
         if (!endOptions && arg == L"--") {
             endOptions = true;
             continue;

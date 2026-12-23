@@ -204,12 +204,20 @@ def make_pwd_folder(src):
 
 def test_cli_basics():
     r = run_tool(["--version"])
-    expect(r.returncode == 0 and "w2lfix 1.1.0" in r.out, "bad version output", r)
+    expect(r.returncode == 0 and "w2lfix 1.1.1" in r.out, "bad version output", r)
     r = run_tool(["--help"])
-    expect(r.returncode == 0 and "用法:" in r.out and "--password-file" in r.out
-           and "--no-bom" in r.out and "--thread-mode" in r.out and "--threads" in r.out
-           and "--buffer-memory-mb" in r.out and "--config" in r.out
-           and "w2lfix" in r.out, "bad help", r)
+    all_options = ("--help", "--version", "--dry-run", "--quiet", "--verbose",
+                   "--no-name-fix", "--all-archives", "--no-content", "--bom", "--no-bom",
+                   "--content", "--password", "--password-file", "--output",
+                   "--archive-codepage", "--max-depth", "--config", "--thread-mode",
+                   "--threads", "--buffer-memory-mb", "--memory-limit-mb")
+    expect(r.returncode == 0 and "用法:" in r.out and "-help" in r.out
+           and all(opt in r.out for opt in all_options) and "w2lfix" in r.out,
+           "bad help", r)
+    for alias in ("-help", "-h"):
+        rh = run_tool([alias])
+        expect(rh.returncode == 0 and rh.out == r.out,
+               f"{alias} did not print all usage identical to --help", rh)
     r = run_tool([])
     expect(r.returncode == 2 and "至少指定" in r.err, "no-arg usage error missing", r)
     r = run_tool(["--not-an-option", "x"])
@@ -228,6 +236,42 @@ def test_cli_basics():
     expect(r.returncode == 1 and "路径不存在" in r.err and "预览完成（有错误" in r.out, "missing path", r)
     r = run_tool(["--password=", "--help"])
     expect(r.returncode == 2 and "密码不能为空" in r.err, "empty password", r)
+
+
+def test_single_dash_long_options():
+    root = newdir("single_dash")
+    wb(root / "single.txt", "中文内容。\n".encode("gbk"))
+    before = snapshot(root)
+
+    r = run_tool(["-dry-run", "-verbose", "-threads", "2", "-buffer-memory-mb", "1",
+                  "-content", "gbk", root])
+    expect_ok(r, "single-dash long options preview")
+    for needle in ("线程模式=fixed", "工作线程=2", "内存写缓冲=1 MiB"):
+        expect(needle in r.out, f"single-dash option not applied: {needle}", r)
+    expect(snapshot(root) == before, "single-dash preview modified the input")
+
+    out = WORK / "single_dash_out"
+    rmtree_force(out)
+    ro = run_tool(["-bom", "-threads", "3", "-buffer-memory-mb", "1", "-output", out, root])
+    expect_ok(ro, "single-dash long options actual run")
+    expect_utf8(out / "single_dash" / "single.txt", "中文内容。\n")
+    expect(snapshot(root) == before, "single-dash -output modified the input")
+
+    cfg = WORK / "single_dash.conf"
+    cfg.write_text("thread_mode = single\nworker_threads = 9\nbuffer_memory_mb = 5\n",
+                   encoding="utf-8")
+    rc = run_tool(["-config", cfg, "-verbose", "-dry-run", root])
+    expect_ok(rc, "single-dash -config")
+    for needle in ("线程模式=single", "工作线程=1", "内存写缓冲=5 MiB"):
+        expect(needle in rc.out, f"single-dash -config not applied: {needle}", rc)
+
+    # After "--", a path literally named "-help" is still a path, not an option.
+    literal = newdir("single_dash_literal")
+    wb(literal / "-help", b"plain ascii\n")
+    before_literal = snapshot(literal)
+    rl = run_tool(["-dry-run", "--", "-help"], cwd=literal)
+    expect_ok(rl, "literal -help path after --")
+    expect(snapshot(literal) == before_literal, "literal -help path was modified")
 
 
 def test_smoke_inplace():
@@ -848,6 +892,7 @@ def main():
     WORK.mkdir(parents=True)
     tests = {
         "cli": test_cli_basics,
+        "single_dash": test_single_dash_long_options,
         "smoke": test_smoke_inplace,
         "flags": test_flags_and_output,
         "bom": test_bom_default,
