@@ -2,9 +2,16 @@
 
 #include "encoding.h"
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
+
+enum class ThreadMode {
+    Auto,
+    Single,
+    Fixed,
+};
 
 struct Options {
     bool dryRun = false;
@@ -19,6 +26,9 @@ struct Options {
     bool addUtf8Bom = true;
     std::wstring outputDir;
     std::wstring password;
+    ThreadMode threadMode = ThreadMode::Auto;
+    int workerThreads = 4;
+    uint64_t bufferMemoryMb = 64;
 };
 
 struct Stats {
@@ -64,7 +74,7 @@ private:
     std::wstring exeDir_;
     std::wstring sevenZip_;
     std::wstring tempRoot_;
-    uint64_t counter_ = 0;
+    std::atomic<uint64_t> counter_{0};
 
     bool ensureTempRoot();
     bool locateSevenZip();

@@ -39,9 +39,9 @@ class Result:
         return f"Result(rc={self.returncode}, out={self.out!r}, err={self.err!r})"
 
 
-def run_tool(args, cwd=None, timeout=180, stdin=subprocess.DEVNULL):
+def run_tool(args, cwd=None, timeout=180, stdin=subprocess.DEVNULL, exe=EXE):
     start = time.time()
-    cp = subprocess.run([str(EXE), *[str(a) for a in args]], cwd=str(cwd or WORK),
+    cp = subprocess.run([str(exe), *[str(a) for a in args]], cwd=str(cwd or WORK),
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=stdin, timeout=timeout)
     return Result(cp, cp.stdout, cp.stderr, time.time() - start)
 
@@ -204,10 +204,12 @@ def make_pwd_folder(src):
 
 def test_cli_basics():
     r = run_tool(["--version"])
-    expect(r.returncode == 0 and "w2lfix 1.0.1" in r.out, "bad version output", r)
+    expect(r.returncode == 0 and "w2lfix 1.1.0" in r.out, "bad version output", r)
     r = run_tool(["--help"])
     expect(r.returncode == 0 and "用法:" in r.out and "--password-file" in r.out
-           and "--no-bom" in r.out and "w2lfix" in r.out, "bad help", r)
+           and "--no-bom" in r.out and "--thread-mode" in r.out and "--threads" in r.out
+           and "--buffer-memory-mb" in r.out and "--config" in r.out
+           and "w2lfix" in r.out, "bad help", r)
     r = run_tool([])
     expect(r.returncode == 2 and "至少指定" in r.err, "no-arg usage error missing", r)
     r = run_tool(["--not-an-option", "x"])
@@ -761,6 +763,86 @@ def test_encrypted_archives():
     no_temp_debris(nopwd_dir)
 
 
+def test_concurrency_and_config():
+    base = newdir("concurrency_base")
+    fixture_smoke(base)
+    for i in range(24):
+        line = f"ASCII bulk file #{i:02d} for buffered conversion.\n".encode("ascii")
+        wb(base / "bulk" / f"bulk_{i:02d}.txt", line * 2500)
+
+    single = newdir("concurrency_single")
+    multi = newdir("concurrency_multi")
+    shutil.copytree(base, single, dirs_exist_ok=True)
+    shutil.copytree(base, multi, dirs_exist_ok=True)
+
+    r1 = run_tool(["--threads", "1", "--verbose", single], timeout=120)
+    r4 = run_tool(["--threads", "4", "--buffer-memory-mb", "1", "--verbose", multi], timeout=120)
+    expect_ok(r1, "single-thread run")
+    expect_ok(r4, "four-thread buffered run")
+    expect("线程模式=single" in r1.out and "工作线程=1" in r1.out, "wrong single-thread diagnostics", r1)
+    expect("线程模式=fixed" in r4.out and "工作线程=4" in r4.out
+           and "内存写缓冲=1 MiB" in r4.out, "wrong fixed-thread diagnostics", r4)
+    expect("内存批" not in r1.out + r1.err, "single-thread path unexpectedly used batching", r1)
+    expect((r4.out + r4.err).count("内存批") >= 2,
+           "small buffer should have flushed at least two batches", r4)
+    expect(snapshot(single) == snapshot(multi),
+           "four-thread buffered output differs from single-thread output")
+    expect("扫描 40 个文件，文本转码 36 个，名称修复 4 个，压缩包重打包 0 个，跳过 0 个，错误 0 个" in r4.out,
+           "unexpected multi-thread summary", r4)
+    no_temp_debris(multi)
+
+    # A w2lfix.conf beside the executable is loaded automatically.
+    app = newdir("config_auto_exe")
+    app_exe = app / "w2lfix.exe"
+    shutil.copy2(EXE, app_exe)
+    (app / "w2lfix.conf").write_text(
+        "[w2lfix]\n# auto-loaded test config\nthread_mode = fixed\n"
+        "worker_threads = 2\nbuffer_memory_mb = 3\n", encoding="utf-8")
+    ra = run_tool(["--verbose", "--dry-run", base], exe=app_exe)
+    expect_ok(ra, "auto config load")
+    for needle in ("线程模式=fixed", "工作线程=2", "内存写缓冲=3 MiB"):
+        expect(needle in ra.out, f"auto-loaded config not reflected: {needle}", ra)
+
+    # Command line wins over the config even when it appears before --config.
+    rext = newdir("config_external")
+    ext = rext / "custom.conf"
+    ext.write_text(
+        "\ufeff[w2lfix]\n; explicit UTF-8 BOM config\nthread_mode = single\n"
+        "worker_threads = 9\nbuffer_memory_mb = 5\n", encoding="utf-8")
+    re = run_tool(["--verbose", "--dry-run", "--config", ext, base])
+    expect_ok(re, "explicit config load")
+    for needle in ("线程模式=single", "工作线程=1", "内存写缓冲=5 MiB"):
+        expect(needle in re.out, f"explicit config not reflected: {needle}", re)
+
+    ro = run_tool(["--threads", "3", "--buffer-memory-mb", "4", "--verbose", "--dry-run",
+                   "--config", ext, base])
+    expect_ok(ro, "command line config override")
+    for needle in ("线程模式=fixed", "工作线程=3", "内存写缓冲=4 MiB"):
+        expect(needle in ro.out, f"command line did not override config: {needle}", ro)
+
+    rc = run_tool(["--thread-mode", "single", "--verbose", "--dry-run", base], exe=app_exe)
+    expect_ok(rc, "command line thread-mode overrides auto config")
+    expect("线程模式=single" in rc.out and "工作线程=1" in rc.out
+           and "内存写缓冲=3 MiB" in rc.out, "thread-mode override did not keep other config", rc)
+
+    # Bad or missing config files must fail before touching any input.
+    bad = rext / "bad.conf"
+    bad.write_text("thread_mode = warp\n", encoding="utf-8")
+    rb = run_tool(["--config", bad, "--dry-run", base])
+    expect(rb.returncode == 2 and "thread_mode 无效" in rb.err, "invalid config was not rejected", rb)
+    missing = rext / "missing.conf"
+    rm = run_tool(["--config", missing, "--dry-run", base])
+    expect(rm.returncode == 2 and "配置文件不存在或无法访问" in rm.err, "missing config not reported", rm)
+    badnum = rext / "badnum.conf"
+    badnum.write_text("worker_threads = 0\n", encoding="utf-8")
+    rn = run_tool(["--config", badnum, "--dry-run", base])
+    expect(rn.returncode == 2 and "worker_threads" in rn.err, "out-of-range worker_threads accepted", rn)
+    for opt, value in (("--threads", "65"), ("--thread-mode", "nonsense"), ("--buffer-memory-mb", "0")):
+        rr = run_tool([opt, value, "--dry-run", base])
+        expect(rr.returncode == 2 and ("需要" in rr.err or "未知的线程模式" in rr.err),
+               f"invalid {opt} value accepted", rr)
+
+
 def main():
     rmtree_force(WORK)
     WORK.mkdir(parents=True)
@@ -773,6 +855,7 @@ def main():
         "collision": test_nested_markers_and_collision,
         "formats": test_archive_formats,
         "encryption": test_encrypted_archives,
+        "concurrency": test_concurrency_and_config,
     }
     wanted = sys.argv[1:] or list(tests)
     failed = 0

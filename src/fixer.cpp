@@ -4,16 +4,46 @@
 #include "fixer.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
 namespace {
 
 const uint64_t kMaxTextBytes = 64ull * 1024ull * 1024ull;
+const size_t kMaxBufferedFiles = 4096;
+
+struct PreparedTextResult {
+    enum class Kind { Unchanged, Converted, TooLarge, Error };
+    Kind kind = Kind::Unchanged;
+    uint32_t errorCode = 0;
+    std::string utf8;
+    std::wstring sourceLabel;
+};
+
+unsigned resolveWorkerCount(const Options& opt) {
+    if (opt.threadMode == ThreadMode::Single) return 1;
+    if (opt.threadMode == ThreadMode::Fixed) {
+        return static_cast<unsigned>(std::max(1, std::min(opt.workerThreads, 64)));
+    }
+    unsigned hardware = std::thread::hardware_concurrency();
+    if (hardware == 0) hardware = 4;
+    return std::min<unsigned>(hardware, 32);
+}
+
+const wchar_t* threadModeName(ThreadMode mode) {
+    switch (mode) {
+        case ThreadMode::Single: return L"single";
+        case ThreadMode::Fixed: return L"fixed";
+        case ThreadMode::Auto: return L"auto";
+    }
+    return L"auto";
+}
 
 std::wstring lowerAscii(std::wstring s) {
     for (wchar_t& c : s) {
@@ -205,20 +235,32 @@ bool writeFileBytes(const std::wstring& path, const std::string& data) {
     if (h == INVALID_HANDLE_VALUE) return false;
     size_t done = 0;
     bool ok = true;
+    DWORD savedError = 0;
     while (done < data.size()) {
         DWORD want = static_cast<DWORD>(std::min<size_t>(data.size() - done, 8ull * 1024ull * 1024ull));
         DWORD wrote = 0;
         if (!WriteFile(h, data.data() + done, want, &wrote, nullptr) || wrote == 0) {
+            savedError = GetLastError();
+            if (savedError == 0) savedError = ERROR_WRITE_FAULT;
             ok = false;
             break;
         }
         done += wrote;
     }
     if (ok) {
-        if (!FlushFileBuffers(h)) ok = false;
+        if (!FlushFileBuffers(h)) {
+            savedError = GetLastError();
+            if (savedError == 0) savedError = ERROR_WRITE_FAULT;
+            ok = false;
+        }
     }
     CloseHandle(h);
-    if (!ok) DeleteFileW(path.c_str());
+    if (!ok) {
+        DeleteFileW(path.c_str());
+        // Keep the write/flush error for callers even though DeleteFileW may
+        // overwrite the thread's last-error value.
+        SetLastError(savedError);
+    }
     return ok;
 }
 
@@ -1284,51 +1326,291 @@ bool Fixer::processDirectory(std::wstring dir, const std::wstring& display,
         bool directory;
         bool reparse;
     };
-    std::vector<Entry> entries;
-    WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW(joinPath(dir, L"*").c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) {
-        DWORD e = GetLastError();
-        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_NO_MORE_FILES) {
-            if (renameSelf && opt_.nameFix) return maybeRename(dir, display, true);
-            return true;
-        }
-        error(L"无法列出目录: " + display + L"（" + formatWinError(e) + L"）");
-        return false;
-    }
-    do {
-        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
-        entries.push_back({joinPath(dir, fd.cFileName), fd.cFileName,
-                           (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0,
-                           (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0});
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
-    std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
-        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
-    });
+    auto enumerate = [&](const std::wstring& d, std::vector<Entry>& entries) -> DWORD {
+        entries.clear();
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW(joinPath(d, L"*").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return GetLastError();
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            entries.push_back({joinPath(d, fd.cFileName), fd.cFileName,
+                               (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0,
+                               (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0});
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+        std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+            return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+        });
+        return ERROR_SUCCESS;
+    };
 
     bool ok = true;
-    for (const Entry& e : entries) {
-        std::wstring childDisplay = displayJoin(display, e.name);
-        if (e.reparse) {
-            if (staging) {
-                error(L"压缩包内包含符号链接或其他重解析点，拒绝处理: " + childDisplay);
-                ok = false;
-            } else {
-                warning(L"跳过符号链接或联接点: " + childDisplay);
-                ++stats_.skipped;
+    std::unordered_set<std::wstring> preparedPaths;
+    const unsigned workers = resolveWorkerCount(opt_);
+
+    // Plain-file content conversion and the independent per-file temp-write /
+    // replace operations run in worker pools. Prepared data stays in memory
+    // until its batch reaches the configured budget. Renames, archives,
+    // logging, and statistics stay on this thread, which preserves collision
+    // handling and the original sequential algorithm's observable ordering.
+    if (workers > 1 && opt_.contentMode != TextEncoding::Off) {
+        struct BatchJob {
+            std::wstring path;
+            std::wstring display;
+            uint64_t bytes = 0;
+            PreparedTextResult result;
+        };
+        std::vector<BatchJob> jobs;
+        uint64_t bufferedBytes = 0;
+        const uint64_t memoryMb =
+            std::max<uint64_t>(1, std::min<uint64_t>(opt_.bufferMemoryMb, 65536));
+        const uint64_t budget = memoryMb * 1024ull * 1024ull;
+
+        auto prepareOne = [&](const std::wstring& path) -> PreparedTextResult {
+            PreparedTextResult result;
+            std::string bytes;
+            bool larger = false;
+            if (!readFileContents(path, kMaxTextBytes, bytes, larger)) {
+                result.kind = PreparedTextResult::Kind::Error;
+                result.errorCode = GetLastError();
+                return result;
             }
-            continue;
-        }
-        if (e.directory) {
-            if (!processDirectory(e.path, childDisplay, true, depth, staging)) ok = false;
-        } else {
-            std::wstring current = e.path;
-            if (!processFile(current, childDisplay, depth)) ok = false;
-            if (opt_.nameFix && !maybeRename(current, childDisplay, false)) ok = false;
-        }
+            if (larger) {
+                result.kind = PreparedTextResult::Kind::TooLarge;
+                return result;
+            }
+            TextConvertResult converted = convertTextBytes(bytes, opt_.contentMode, opt_.addUtf8Bom);
+            if (converted.converted) {
+                result.kind = PreparedTextResult::Kind::Converted;
+                result.utf8 = std::move(converted.utf8);
+                result.sourceLabel = std::move(converted.sourceLabel);
+            }
+            return result;
+        };
+
+        auto commitBatch = [&]() -> bool {
+            if (jobs.empty()) return true;
+            std::vector<std::thread> pool;
+            const size_t threadCount = std::min<size_t>(workers, jobs.size());
+            if (threadCount > 1) {
+                std::atomic<size_t> nextIndex{0};
+                auto consume = [&]() {
+                    for (;;) {
+                        size_t index = nextIndex.fetch_add(1);
+                        if (index >= jobs.size()) break;
+                        jobs[index].result = prepareOne(jobs[index].path);
+                    }
+                };
+                try {
+                    for (size_t i = 1; i < threadCount; ++i) pool.emplace_back(consume);
+                } catch (...) {
+                    // If a worker cannot be created, still finish the queued
+                    // work on the remaining threads and this thread.
+                }
+                consume();
+                for (auto& t : pool) t.join();
+            } else {
+                for (auto& job : jobs) job.result = prepareOne(job.path);
+            }
+
+            if (opt_.verbose) {
+                note(L"[内存批] 已准备 " + std::to_wstring(jobs.size()) + L" 个文本文件，输入合计 " +
+                     std::to_wstring(bufferedBytes) + L" 字节");
+            }
+
+            // Converted plain files are independent (renames happen later in
+            // the sequenced pass), so their temp-file writes and atomic
+            // replacements can also run in parallel. Logging and stats stay
+            // on this thread in original order.
+            struct WriteOutcome {
+                enum class Kind { None, Ok, TempNameError, WriteError, ReplaceError };
+                Kind kind = Kind::None;
+                DWORD errorCode = 0;
+            };
+            std::vector<WriteOutcome> outcomes(jobs.size());
+            auto writeJob = [&](size_t index) {
+                if (jobs[index].result.kind != PreparedTextResult::Kind::Converted) return;
+                WriteOutcome outcome;
+                std::wstring temp = newTempSibling(jobs[index].path);
+                if (temp.empty()) {
+                    outcome.kind = WriteOutcome::Kind::TempNameError;
+                } else if (!writeFileBytes(temp, jobs[index].result.utf8)) {
+                    outcome.kind = WriteOutcome::Kind::WriteError;
+                    outcome.errorCode = GetLastError();
+                } else if (!replaceFilePreservingMetadata(temp, jobs[index].path)) {
+                    outcome.kind = WriteOutcome::Kind::ReplaceError;
+                    outcome.errorCode = GetLastError();
+                    DeleteFileW(temp.c_str());
+                } else {
+                    outcome.kind = WriteOutcome::Kind::Ok;
+                }
+                outcomes[index] = outcome;
+            };
+            if (!opt_.dryRun) {
+                const size_t writeThreadCount = std::min<size_t>(workers, jobs.size());
+                if (writeThreadCount > 1) {
+                    std::vector<std::thread> writers;
+                    std::atomic<size_t> nextWrite{0};
+                    auto consumeWrite = [&]() {
+                        for (;;) {
+                            size_t index = nextWrite.fetch_add(1);
+                            if (index >= jobs.size()) break;
+                            writeJob(index);
+                        }
+                    };
+                    try {
+                        for (size_t i = 1; i < writeThreadCount; ++i) writers.emplace_back(consumeWrite);
+                    } catch (...) {
+                        // Thread creation failure is non-fatal; finish all
+                        // queued writes on the remaining threads and this one.
+                    }
+                    consumeWrite();
+                    for (auto& t : writers) t.join();
+                } else {
+                    for (size_t i = 0; i < jobs.size(); ++i) writeJob(i);
+                }
+            }
+
+            bool batchOk = true;
+            for (size_t index = 0; index < jobs.size(); ++index) {
+                const BatchJob& job = jobs[index];
+                ++stats_.scanned;
+                preparedPaths.insert(job.path);
+                const PreparedTextResult& result = job.result;
+                bool fileOk = true;
+                if (result.kind == PreparedTextResult::Kind::Error) {
+                    error(L"无法读取文件: " + job.display + L"（" +
+                          formatWinError(result.errorCode) + L"）");
+                    fileOk = false;
+                } else if (result.kind == PreparedTextResult::Kind::TooLarge) {
+                    ++stats_.skipped;
+                    note(L"[跳过] " + job.display + L": 文件超过 64 MiB，未做内容转码");
+                } else if (result.kind == PreparedTextResult::Kind::Converted) {
+                    std::wstring desc = result.sourceLabel +
+                                        (opt_.addUtf8Bom ? L" → UTF-8 BOM" : L" → UTF-8");
+                    if (opt_.dryRun) {
+                        action(L"[文本] " + job.display + L": " + desc);
+                        ++stats_.textFixed;
+                    } else {
+                        const WriteOutcome& outcome = outcomes[index];
+                        if (outcome.kind == WriteOutcome::Kind::TempNameError) {
+                            error(L"无法为文本文件创建临时文件: " + job.display);
+                            fileOk = false;
+                        } else if (outcome.kind == WriteOutcome::Kind::WriteError) {
+                            DWORD e = outcome.errorCode;
+                            std::wstring message = L"无法在目标目录创建转码临时文件: " + job.display +
+                                                   L"（" + formatWinError(e) + L"）";
+                            if (e == ERROR_ACCESS_DENIED) {
+                                message += L"\n提示: 目标目录不可写，或程序本身位于沙盒/受限目录（低完整性进程）。"
+                                           L"请把整个 w2lfix 文件夹复制到普通目录后重试，或用 -o 指定可写输出目录。";
+                            }
+                            error(message);
+                            fileOk = false;
+                        } else if (outcome.kind == WriteOutcome::Kind::ReplaceError) {
+                            error(L"无法替换文本文件（文件可能被占用或只读）: " + job.display +
+                                  L"（" + formatWinError(outcome.errorCode) + L"）");
+                            fileOk = false;
+                        } else if (outcome.kind == WriteOutcome::Kind::Ok) {
+                            action(L"[文本] " + job.display + L": " + desc);
+                            ++stats_.textFixed;
+                        } else {
+                            error(L"内部错误: 文本文件写入未完成: " + job.display);
+                            fileOk = false;
+                        }
+                    }
+                }
+                if (!fileOk) batchOk = false;
+            }
+            jobs.clear();
+            bufferedBytes = 0;
+            return batchOk;
+        };
+
+        // First pass: locate plain files throughout this subtree and convert
+        // their content in memory. Archives are left for the sequenced pass.
+        auto collect = [&](auto&& self, const std::wstring& d,
+                           const std::wstring& disp) -> bool {
+            std::vector<Entry> entries;
+            DWORD e = enumerate(d, entries);
+            if (e != ERROR_SUCCESS) {
+                if (e == ERROR_FILE_NOT_FOUND || e == ERROR_NO_MORE_FILES) return true;
+                // The sequenced pass will report the directory error.
+                return false;
+            }
+            bool collectedOk = true;
+            for (const Entry& entry : entries) {
+                if (entry.reparse) continue;
+                std::wstring childDisplay = displayJoin(disp, entry.name);
+                if (entry.directory) {
+                    if (!self(self, entry.path, childDisplay)) collectedOk = false;
+                    continue;
+                }
+                if (looksLikeArchive(entry.path)) continue;
+                uint64_t bytes = 0;
+                WIN32_FILE_ATTRIBUTE_DATA info{};
+                if (GetFileAttributesExW(entry.path.c_str(), GetFileExInfoStandard, &info)) {
+                    bytes = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+                }
+                if (!jobs.empty() &&
+                    (bufferedBytes + bytes > budget || jobs.size() >= kMaxBufferedFiles)) {
+                    if (!commitBatch()) collectedOk = false;
+                }
+                jobs.push_back({entry.path, childDisplay, bytes, PreparedTextResult{}});
+                bufferedBytes += bytes;
+                if (bufferedBytes >= budget || jobs.size() >= kMaxBufferedFiles) {
+                    if (!commitBatch()) collectedOk = false;
+                }
+            }
+            return collectedOk;
+        };
+        if (!collect(collect, dir, display)) ok = false;
+        if (!jobs.empty() && !commitBatch()) ok = false;
     }
-    if (renameSelf && opt_.nameFix && !maybeRename(dir, display, true)) ok = false;
+
+    // Second pass: walk in the original sorted order for archives and name
+    // repairs. Files already converted in memory are skipped here.
+    auto finish = [&](auto&& self, std::wstring d, const std::wstring& disp,
+                      bool doRenameSelf, bool isStaging, int dep) -> bool {
+        std::vector<Entry> entries;
+        DWORD e = enumerate(d, entries);
+        if (e != ERROR_SUCCESS) {
+            if (e == ERROR_FILE_NOT_FOUND || e == ERROR_NO_MORE_FILES) {
+                if (doRenameSelf && opt_.nameFix) return maybeRename(d, disp, true);
+                return true;
+            }
+            error(L"无法列出目录: " + disp + L"（" + formatWinError(e) + L"）");
+            return false;
+        }
+        bool finishOk = true;
+        for (const Entry& entry : entries) {
+            std::wstring childDisplay = displayJoin(disp, entry.name);
+            if (entry.reparse) {
+                if (isStaging) {
+                    error(L"压缩包内包含符号链接或其他重解析点，拒绝处理: " + childDisplay);
+                    finishOk = false;
+                } else {
+                    warning(L"跳过符号链接或联接点: " + childDisplay);
+                    ++stats_.skipped;
+                }
+                continue;
+            }
+            if (entry.directory) {
+                if (!self(self, entry.path, childDisplay, true, isStaging, dep)) finishOk = false;
+            } else {
+                std::wstring current = entry.path;
+                auto prepared = preparedPaths.find(entry.path);
+                if (prepared != preparedPaths.end()) {
+                    preparedPaths.erase(prepared);
+                } else {
+                    if (!processFile(current, childDisplay, dep)) finishOk = false;
+                }
+                if (opt_.nameFix && !maybeRename(current, childDisplay, false)) finishOk = false;
+            }
+        }
+        if (doRenameSelf && opt_.nameFix && !maybeRename(d, disp, true)) finishOk = false;
+        return finishOk;
+    };
+    if (!finish(finish, dir, display, renameSelf, staging, depth)) ok = false;
     return ok;
 }
 
@@ -1360,6 +1642,11 @@ int Fixer::run(const std::vector<std::wstring>& rawInputs) {
     locateSevenZip();
     if (!ensureTempRoot()) {
         error(L"无法在系统临时目录下创建工作目录");
+    }
+    if (opt_.verbose) {
+        note(L"[并发] 线程模式=" + std::wstring(threadModeName(opt_.threadMode)) +
+             L"，工作线程=" + std::to_wstring(resolveWorkerCount(opt_)) +
+             L"，内存写缓冲=" + std::to_wstring(opt_.bufferMemoryMb) + L" MiB");
     }
 
     std::vector<std::wstring> inputs;

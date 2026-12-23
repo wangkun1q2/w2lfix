@@ -1,4 +1,4 @@
-# w2lfix 1.0.1
+# w2lfix 1.1.0
 
 `w2lfix` 是一个 Windows x64 纯命令行 C++ 工具，用来批量修复文件从 Windows 传到 Linux 后出现的各种乱码：
 
@@ -7,10 +7,21 @@
 - **压缩包乱码**：自动递归解压 → 修复内部文件名和内容 → 重新打包；覆盖 ZIP、7Z、TAR、TAR.GZ、TAR.BZ2、TAR.XZ、单文件 GZ/BZ2/XZ，以及 7-Zip 能读取的更多格式（如 RAR、WIM、CAB 等）。
 - **加密压缩包**：可用 `-p` / `--password` 或 `--password-file` 传入密码；修复后保留 ZIP/7z 的加密。
 - **不改坏二进制**：自动模式下，二进制文件（图片、程序、数据库等）按字节保持原样。
+- **多线程与内存写缓冲**：默认按 CPU 自动并行读取、识别、转码并写回独立的小文本文件；一批小文件先放在内存中，累计到预算或 4096 个文件后再统一写回。线程模式、工作线程数和内存预算可通过 `w2lfix.conf` 或命令行调整。
 
 > 默认**原地修复**。第一次使用建议加 `-n` 预览，或用 `-o` 输出到新目录、保留原文件。
 >
 > **默认写 UTF-8 BOM**：Windows 记事本、Windows PowerShell 5.1 的 `Get-Content` 等默认读取方式会自动识别 UTF-8，不会再按 GBK 显示成乱码。只给 Linux 脚本/工具读取且不能接受 BOM 时，才需要加 `--no-bom`。
+
+## 发布版本与下载
+
+| 版本 | Release 页面 | 默认文本输出 | 说明 |
+| --- | --- | --- | --- |
+| **v1.1.0（当前版本）** | [GitHub Release v1.1.0](https://github.com/wangkun1q2/w2lfix/releases/tag/v1.1.0) | 带 UTF-8 BOM | 在 v1.0.1 基础上新增多线程、内存写缓冲和 `w2lfix.conf` 配置 |
+| v1.0.1 | [GitHub Release v1.0.1](https://github.com/wangkun1q2/w2lfix/releases/tag/v1.0.1) | 带 UTF-8 BOM | Windows 默认即可自动识别 UTF-8，支持 `--bom` / `--no-bom` |
+| v1.0.0（历史版） | [GitHub Release v1.0.0](https://github.com/wangkun1q2/w2lfix/releases/tag/v1.0.0) | 无 UTF-8 BOM | 历史行为重建包，无 `--bom` / `--no-bom` |
+
+每个版本对应独立的 Git 提交和 tag。Release 中的 `w2lfix-<版本>-win64.zip` 是编译好的 Windows x64 发布包；GitHub 自动生成的 **Source code (zip/tar.gz)** 是对应版本的纯源码快照，不包含其他版本的源码或发布包。
 
 ## 目录内文件
 
@@ -21,6 +32,7 @@
 | `w2lfix.exe` | 主程序 |
 | `7z.exe`、`7z.dll` | 压缩包读取与重打包（可执行文件同目录自带） |
 | `7-Zip-License.txt` | 7-Zip 的许可证 |
+| `w2lfix.conf` | 可选的默认配置（随包提供）；不存在时使用内置默认值 |
 
 源码、测试、构建脚本和说明也在此目录。运行时不依赖 Python。
 
@@ -54,6 +66,15 @@ w2lfix.exe [选项] <文件或文件夹> [更多路径...]
 
 # 仅给 Linux 脚本/工具读取、明确不要 BOM 时
 .\w2lfix.exe --no-bom "D:\接收\源码"
+
+# 并行 4 线程处理，小文件文本的内存写缓冲预算 1 MiB
+.\w2lfix.exe --threads 4 --buffer-memory-mb 1 "D:\接收\大量小文件"
+
+# 强制单线程（排查识别、改名或权限问题时很有用）
+.\w2lfix.exe --threads 1 "D:\接收\资料"
+
+# 使用指定配置文件；命令行参数仍可覆盖配置
+.\w2lfix.exe --config "D:\接收\my-w2lfix.conf" "D:\接收\资料"
 ```
 
 命令行用法错误退出码为 `2`；处理出错或部分失败为 `1`；全部成功为 `0`。
@@ -74,12 +95,37 @@ w2lfix.exe [选项] <文件或文件夹> [更多路径...]
 | `--all-archives` | 把 `.docx`、`.xlsx`、`.jar` 等 ZIP 结构文档也当压缩包进入处理。默认跳过它们，避免破坏 Office 文档。 |
 | `--archive-codepage <n>` | 旧 ZIP/TAR 文件名的代码页，默认 `936`（GBK）；`0` 表示自动。只影响旧式文件名。 |
 | `--max-depth <n>` | 压缩包递归层数上限，默认 `8`，允许 `0`–`64`。`0` 表示不解压（压缩包文件和名字仍可被修复），`1` 表示只处理最外层压缩包。 |
+| `--thread-mode <模式>` | 线程模式：`auto`（默认，自动选择）、`single`（单线程）、`fixed`（固定数量，数量取 `worker_threads`，默认 4）。 |
+| `--threads <n\|auto>` | 并发工作线程数：`auto` 或 `0` 自动；`1` 单线程；`2`–`64` 固定线程数。会同时设置线程模式；与 `--thread-mode` 以命令行中最后出现者为准。 |
+| `--buffer-memory-mb <n>` | 小文件文本的内存写缓冲预算，单位 MiB，默认 `64`，范围 `1`–`65536`；别名 `--memory-limit-mb`。它不是整个进程的硬内存上限。 |
+| `--config <文件>` | 使用指定配置文件。未指定时自动读取程序同目录的 `w2lfix.conf`（如果存在）。命令行选项优先于配置文件。 |
 | `-q, --quiet` | 不输出正常明细与汇总，只输出错误。 |
 | `-v, --verbose` | 输出更多细节。 |
 | `-h, --help` | 显示帮助。 |
 | `-V, --version` | 显示版本。 |
 
 长选项也支持 `--选项=值` 形式；文件名以 `-` 开头时可先写 `--` 表示选项结束。
+
+## 多线程、内存写缓冲与配置
+
+- 默认 `thread_mode = auto`：自动模式使用 `min(逻辑 CPU 数, 32)` 个工作线程（获取失败时回退到 4）。`single` 使用原来的单线程顺序；`fixed` 使用 `worker_threads`（默认 4，范围 1–64）个线程。
+- 并行部分针对普通文本文件的内容：读取 → 编码识别 → 转成 UTF-8，以及各文件独立临时文件的写入与原子替换。并行结果先放入内存批次，当输入体积累计达到 `buffer_memory_mb` 或文件数达到 4096 个时，由线程池写回。临时文件名使用原子序号，替换只针对各自的目标文件；文件名修复、压缩包解压/重打包、日志与统计仍在主线程按原顺序处理，避免改名和压缩包冲突。
+- `buffer_memory_mb` 默认 64，范围 1–65536。预算按输入文件大小累计，只约束待写回的文本批次，不是整个进程的硬内存上限：单个大文件可能让该批暂时超过预算，路径和文件记录等也有少量开销。想进一步压低内存可加 `--threads 1`。
+- 线程池只针对当前批次启动并在批次结束时回收。单线程和并行模式的功能结果一致；小文件多时并行更有效，单个超大文件不会因为多线程而变快。
+- 默认自动读取程序同目录的 `w2lfix.conf`。配置文件为 UTF-8（可带 BOM；也支持 UTF-16 LE BOM），支持 `#` 或 `;` 行注释、`[section]` 段名和 `key = value`；可用 `--config <文件>` 指定另一份配置。命令行参数会覆盖配置文件，即使它写在 `--config` 前面。未知配置项或无效值会以退出码 `2` 报告。
+
+随包提供的 `w2lfix.conf` 内容：
+
+```ini
+[w2lfix]
+thread_mode = auto
+worker_threads = 4
+buffer_memory_mb = 64
+```
+
+支持的配置项：`thread_mode`（`auto` / `single` / `fixed`）、`worker_threads` / `threads`（1–64）、`buffer_memory_mb` / `buffer-memory-mb` / `memory_limit_mb`（1–65536）。
+
+`--threads` 同时设置线程模式：`auto` 或 `0` 表示自动；`1` 表示单线程；`2`–`64` 表示固定线程数并写入 `worker_threads`。`--threads` 与 `--thread-mode` 同时出现时，以命令行中最后出现者为准。
 
 ## 具体行为
 
@@ -167,7 +213,7 @@ python tests\run_tests.py                 # 全部测试（需要 Python 3.9+）
 python tests\run_tests.py formats         # 只跑某组
 ```
 
-测试会在 `tests/work` 下重新创建自己的临时夹具，结束后可以删除该目录。覆盖：CLI 参数、默认 BOM 与 `--no-bom`、Windows PowerShell 5.1 / .NET 默认读取、原地/输出/预览、文件名修复、只读与时间戳、旧 ZIP/嵌套 ZIP、各压缩格式（7z、ZIP、TAR 及 GZ/BZ2/XZ、单文件流）、WIM→ZIP、AES/ZipCrypto/7z 加密与错误密码安全等。
+测试会在 `tests/work` 下重新创建自己的临时夹具，结束后可以删除该目录。覆盖：CLI 参数、默认 BOM 与 `--no-bom`、Windows PowerShell 5.1 / .NET 默认读取、原地/输出/预览、文件名修复、只读与时间戳、旧 ZIP/嵌套 ZIP、各压缩格式（7z、ZIP、TAR 及 GZ/BZ2/XZ、单文件流）、WIM→ZIP、AES/ZipCrypto/7z 加密与错误密码安全、多线程与单线程结果一致、内存批次分批写回、配置自动加载/显式指定/命令行覆盖/错误配置拒绝等。
 
 ### 韩文识别表的再生成（可选）
 
@@ -178,6 +224,10 @@ python -m pip install wordfreq
 python tools\gen_korean_data.py --check
 python tools\gen_korean_data.py
 ```
+
+## 开源许可证
+
+本项目自身代码采用 [MIT License](LICENSE)（Copyright (c) 2026 wangkun1q2）。
 
 ## 第三方组件
 

@@ -404,10 +404,11 @@ struct NameCandidate {
 } // namespace
 
 const CommonSets& commonSets() {
-    static CommonSets sets;
-    static bool initialized = false;
-    if (initialized) return sets;
-    initialized = true;
+    // Worker threads may call this concurrently. C++11 guarantees that a
+    // function-local static initialized from a lambda is initialized once,
+    // thread-safely; the previous manual bool guard had a data race.
+    static const CommonSets value = [] {
+        CommonSets sets;
 
     // GB2312 level 1: common simplified Chinese characters.
     for (unsigned lead = 0xB0; lead <= 0xD7; ++lead) {
@@ -475,7 +476,9 @@ const CommonSets& commonSets() {
             }
         }
     }
-    return sets;
+        return sets;
+    }();
+    return value;
 }
 
 bool decodeCodePageStrict(const std::string& bytes, unsigned codePage, std::wstring& out) {
