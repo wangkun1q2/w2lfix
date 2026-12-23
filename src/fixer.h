@@ -16,6 +16,7 @@ struct Options {
     int archiveCodepage = 936;
     bool archiveCodepageExplicit = false;
     TextEncoding contentMode = TextEncoding::Auto;
+    bool addUtf8Bom = true;
     std::wstring outputDir;
     std::wstring password;
 };

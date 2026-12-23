@@ -493,17 +493,21 @@ std::string wideToUtf8(const std::wstring& text) {
     return out;
 }
 
-TextConvertResult convertTextBytes(const std::string& bytes, TextEncoding mode) {
+TextConvertResult convertTextBytes(const std::string& bytes, TextEncoding mode,
+                                   bool addUtf8Bom) {
     TextConvertResult result;
     if (mode == TextEncoding::Off || bytes.empty()) return result;
 
+    const std::string bom("\xEF\xBB\xBF", 3);
     auto setResult = [&](const std::string& utf8, const wchar_t* label) {
         result.converted = true;
-        result.utf8 = utf8;
+        result.utf8 = addUtf8Bom ? bom + utf8 : utf8;
         result.sourceLabel = label;
     };
 
-    // UTF-8 with BOM: validate it, then remove the BOM for uniform UTF-8 output.
+    // UTF-8 with BOM: validate it. With BOM output enabled this is already the
+    // desired form and must stay untouched (idempotence and preserved mtime).
+    // Only --no-bom removes the BOM.
     if (bytes.size() >= 3 &&
         static_cast<unsigned char>(bytes[0]) == 0xEF &&
         static_cast<unsigned char>(bytes[1]) == 0xBB &&
@@ -511,7 +515,7 @@ TextConvertResult convertTextBytes(const std::string& bytes, TextEncoding mode) 
         std::string rest = bytes.substr(3);
         std::wstring w;
         if (decodeStrictImpl(rest, CP_UTF8, w) && isPlausibleTextWide(w)) {
-            setResult(rest, L"UTF-8 BOM");
+            if (!addUtf8Bom) setResult(rest, L"UTF-8 BOM");
         }
         return result;
     }
@@ -562,12 +566,16 @@ TextConvertResult convertTextBytes(const std::string& bytes, TextEncoding mode) 
         return result;
     }
 
-    // Valid UTF-8 without a BOM is already in the historical v1.0.0 output form.
-    // Check this before any legacy decoder; a forced --content mode must not
-    // corrupt real UTF-8.
+    // Valid UTF-8 without a BOM. By default add a BOM only to plausible text
+    // (never to binary), so Windows readers select UTF-8 automatically. With
+    // BOM output disabled it is already in the desired form. Check this before
+    // any legacy decoder; a forced --content mode must not corrupt real UTF-8.
     {
         std::wstring w;
         if (decodeStrictImpl(bytes, CP_UTF8, w)) {
+            if (addUtf8Bom && bytesLookLikeText(bytes) && isPlausibleTextWide(w)) {
+                setResult(bytes, L"UTF-8（无 BOM）");
+            }
             return result;
         }
     }

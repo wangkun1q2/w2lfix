@@ -819,9 +819,10 @@ bool Fixer::fixFileContent(const std::wstring& path, const std::wstring& display
         note(L"[跳过] " + display + L": 文件超过 64 MiB，未做内容转码");
         return true;
     }
-    TextConvertResult converted = convertTextBytes(bytes, opt_.contentMode);
+    TextConvertResult converted = convertTextBytes(bytes, opt_.contentMode, opt_.addUtf8Bom);
     if (!converted.converted) return true;
-    std::wstring desc = converted.sourceLabel + L" → UTF-8";
+    std::wstring desc = converted.sourceLabel +
+                        (opt_.addUtf8Bom ? L" → UTF-8 BOM" : L" → UTF-8");
     if (opt_.dryRun) {
         action(L"[文本] " + display + L": " + desc);
         ++stats_.textFixed;

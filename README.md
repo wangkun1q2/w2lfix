@@ -1,13 +1,28 @@
-# w2lfix 1.0.0（历史版本）
+# w2lfix 1.0.1
 
-`w2lfix` 是一个 Windows x64 纯命令行 C++ 工具，用来批量修复文件从 Windows 传到 Linux 后出现的乱码：文件名、文本内容以及压缩包内的文件名和内容。
+`w2lfix` 是一个 Windows x64 纯命令行 C++ 工具，用来批量修复文件从 Windows 传到 Linux 后出现的各种乱码：
 
-这是 **v1.0.0 的历史行为重建包**（以 v1.0.1 代码恢复 1.0.0 的默认行为和选项后重新编译）。它和 v1.0.1 的核心区别：
+- **文件名乱码**：如 `æµ‹è¯•.txt` → `测试.txt`、`ÖÐÎÄ.txt` → `中文.txt`、`娴嬭瘯.txt` → `测试.txt`，并做 Unicode NFC 规范化。
+- **文件内容乱码**：不依赖扩展名，扫描每个文件的内容，把 GBK/GB18030、Big5、Shift_JIS、EUC-KR 等旧编码文本转为 UTF-8，并把无 BOM 的 UTF-8、带 BOM 的 UTF-16/UTF-32 统一输出为**带 BOM 的 UTF-8**。Windows 记事本、Windows PowerShell 5.1 等会据此自动识别为 UTF-8，无需手动选编码。
+- **压缩包乱码**：自动递归解压 → 修复内部文件名和内容 → 重新打包；覆盖 ZIP、7Z、TAR、TAR.GZ、TAR.BZ2、TAR.XZ、单文件 GZ/BZ2/XZ，以及 7-Zip 能读取的更多格式（如 RAR、WIM、CAB 等）。
+- **加密压缩包**：可用 `-p` / `--password` 或 `--password-file` 传入密码；修复后保留 ZIP/7z 的加密。
+- **不改坏二进制**：自动模式下，二进制文件（图片、程序、数据库等）按字节保持原样。
 
-- v1.0.0 **默认把文本统一输出为无 BOM 的 UTF-8**。转换 GBK/GB18030、Big5、Shift_JIS、EUC-KR 等旧编码或带 BOM 的 UTF-16/UTF-32 时，结果都不写 UTF-8 BOM；已有的 UTF-8 BOM 会被移除，无 BOM 的合法 UTF-8 保持不变。
-- v1.0.0 没有 `--bom` / `--no-bom` 选项。
-- Windows 记事本、Windows PowerShell 5.1 的 `Get-Content` 等默认可能按系统 ANSI（如 GBK）打开无 BOM 的 UTF-8，从而仍显示乱码。若希望 Windows 默认读取为 UTF-8，请用 [v1.0.1](https://github.com/wangkun1q2/w2lfix/releases/tag/v1.0.1)。
-- Linux 终端、现代编辑器等原生按 UTF-8 读取的工具可以直接查看 v1.0.0 的无 BOM 输出。
+> 默认**原地修复**。第一次使用建议加 `-n` 预览，或用 `-o` 输出到新目录、保留原文件。
+>
+> **默认写 UTF-8 BOM**：Windows 记事本、Windows PowerShell 5.1 的 `Get-Content` 等默认读取方式会自动识别 UTF-8，不会再按 GBK 显示成乱码。只给 Linux 脚本/工具读取且不能接受 BOM 时，才需要加 `--no-bom`。
+
+## 目录内文件
+
+运行只需要以下同目录文件：
+
+| 文件 | 用途 |
+| --- | --- |
+| `w2lfix.exe` | 主程序 |
+| `7z.exe`、`7z.dll` | 压缩包读取与重打包（可执行文件同目录自带） |
+| `7-Zip-License.txt` | 7-Zip 的许可证 |
+
+源码、测试、构建脚本和说明也在此目录。运行时不依赖 Python。
 
 ## 用法
 
@@ -15,48 +30,156 @@
 w2lfix.exe [选项] <文件或文件夹> [更多路径...]
 ```
 
-先进入解压后的 `winlinux-fix` 目录：
+在 PowerShell 中先进入解压后的目录，例如：
 
 ```powershell
-# 只预览，不改任何文件
+# 只预览，不改任何东西
 .\w2lfix.exe -n "D:\接收\资料"
 
-# 原地修复一个文件或整个文件夹
-.\w2lfix.exe "D:\接收\资料"
+# 确认无误后，原地修复文件或整个文件夹（可一次传多个路径）
+.\w2lfix.exe "D:\接收\资料" "D:\接收\另一个文件.pdf"
 
-# 输出到新目录，保留原件
+# 输出到新目录：原件完全不动
 .\w2lfix.exe -o "D:\已修复" "D:\接收\资料"
 
-# 压缩包密码
-.\w2lfix.exe -p "密码" "D:\接收\加密包.zip"
+# 带密码的压缩包
+.\w2lfix.exe -p "压缩包密码" "D:\接收\资料.zip"
+
+# 密码文件：第一行是密码，避开命令行中的明文密码
+.\w2lfix.exe --password-file ".\pwd.txt" "D:\接收\资料.7z"
+
+# 自动判断不准时，强制指定文本源编码
+.\w2lfix.exe --content gb18030 "D:\接收\旧文本目录"
+.\w2lfix.exe --content euc-kr "D:\接收\韩文.txt"
+
+# 仅给 Linux 脚本/工具读取、明确不要 BOM 时
+.\w2lfix.exe --no-bom "D:\接收\源码"
 ```
 
-运行只需要同目录的 `w2lfix.exe`、`7z.exe`、`7z.dll`。源码位于 `src\`，构建脚本为 `build.ps1`。
+命令行用法错误退出码为 `2`；处理出错或部分失败为 `1`；全部成功为 `0`。
 
 ## 选项
 
-```text
--p, --password <密码>       压缩包密码（修复后保留可保留的加密）
-    --password-file <文件>  从文本文件第一行读取密码
--n, --dry-run               只预览
--o, --output <目录>         复制到新目录处理，原文件不动
-    --content <编码>        auto（默认）、gb18030、big5、shift_jis、euc-kr、cp1252、off
-    --no-content            不转文本内容
-    --no-name-fix           不修文件名
-    --all-archives          把 .docx/.xlsx/.jar 等 ZIP 文档也当压缩包
-    --archive-codepage <n>  旧 ZIP/TAR 文件名代码页，默认 936；0=自动
-    --max-depth <n>         最大嵌套深度，默认 8
--q, --quiet                 只显示错误
--v, --verbose               更多诊断信息
--h, --help                  帮助
--V, --version               版本
+| 选项 | 说明 |
+| --- | --- |
+| `-p, --password <密码>` | 压缩包密码。密码不能为空，也不支持交互式输入。 |
+| `--password-file <文件>` | 从文本文件第一行读取密码；支持 UTF-8（可带 BOM）和 UTF-16 LE BOM，自动去掉行尾 CR/LF。 |
+| `-n, --dry-run` | 预览要做的修复，不修改任何文件。与 `-o` 同用时只在原位置预览，不创建输出目录。 |
+| `-o, --output <目录>` | 先复制到新目录再修复；输出目录不能位于输入内（或包含输入），已存在同名项目时拒绝覆盖。 |
+| `--content <编码>` | 文本源编码：`auto`（默认）、`gb18030`（含 GBK/GB2312）、`big5`、`shift_jis`、`euc-kr`（含 CP949）、`cp1252`、`off`。 |
+| `--no-content` | 等价于 `--content off`：只修文件名和压缩包结构，不转换文本内容。 |
+| `--bom` | 输出 UTF-8 时写入 BOM（默认）。Windows 记事本、旧版 PowerShell 等据此自动按 UTF-8 读取。 |
+| `--no-bom` | 输出 UTF-8 时不写 BOM（已有 UTF-8 BOM 会移除）；适合只给 Linux 脚本/工具读取的文本。 |
+| `--no-name-fix` | 不修文件名，也不做 NFC 规范化；仍可修文件内容与压缩包。 |
+| `--all-archives` | 把 `.docx`、`.xlsx`、`.jar` 等 ZIP 结构文档也当压缩包进入处理。默认跳过它们，避免破坏 Office 文档。 |
+| `--archive-codepage <n>` | 旧 ZIP/TAR 文件名的代码页，默认 `936`（GBK）；`0` 表示自动。只影响旧式文件名。 |
+| `--max-depth <n>` | 压缩包递归层数上限，默认 `8`，允许 `0`–`64`。`0` 表示不解压（压缩包文件和名字仍可被修复），`1` 表示只处理最外层压缩包。 |
+| `-q, --quiet` | 不输出正常明细与汇总，只输出错误。 |
+| `-v, --verbose` | 输出更多细节。 |
+| `-h, --help` | 显示帮助。 |
+| `-V, --version` | 显示版本。 |
+
+长选项也支持 `--选项=值` 形式；文件名以 `-` 开头时可先写 `--` 表示选项结束。
+
+## 具体行为
+
+### 文件名
+
+- UTF-8 字节被当成 CP1252/Latin-1 显示的典型名字（如 `æµ‹è¯•`）会被还原。
+- GBK 被当成 CP1252 显示的典型名字（如 `ÖÐÎÄ`）会被还原；文件内容乱码而名字仍正常的，也会按内容规则修复。
+- 正常的 Unicode 名字不会被改动；改名冲突时使用 ` (fixed)` 后缀，不会覆盖已有文件。
+- 符号链接/联接点会跳过，不跟随。
+
+### 文本内容
+
+- 默认把文本统一保存为**带 BOM 的 UTF-8**：无 BOM 的合法 UTF-8 文本补上 BOM；无 BOM 的旧编码文本转码后加 BOM；带 BOM 的 UTF-16 LE/BE、UTF-32 LE/BE 转为 UTF-8 后加 BOM；已经带 BOM 的合法 UTF-8 不再改写（重复运行不会反复改文件）。
+- **让 Windows 默认读取不再乱码**：带 UTF-8 BOM 时，记事本、Windows PowerShell 5.1 的 `Get-Content`（无需 `-Encoding UTF8`）、.NET `File.ReadAllText` 等会自动识别 UTF-8。没有 BOM 的 UTF-8 会被这些旧式默认设置当成 ANSI（中文系统为 CP936/GBK），中文就显示为 `鎴戞槸…` 之类的乱码。
+- `--no-bom`：不写 BOM（已有 UTF-8 BOM 会移除），适合只给 Linux 脚本/工具读取，或格式明确禁止 BOM 的文本；部分脚本的 shebang、严格的 JSON 解析器可能不接受 BOM。`--no-content` / `--content off` 则完全不改内容，也不会加 BOM。
+- 自动识别默认开启（`--content auto`）：根据内容和严格往返解码评分自动选择 GBK/GB18030、Big5、Shift_JIS、EUC-KR；只有当结果足够像对应语言文本时才转换。
+- **不依赖扩展名**：`.bin`、`.dat`、未知后缀一样会被检查；反之 `.txt` 如果内容是二进制，也不会被强制转码。
+- 含 NUL 等控制字节的二进制、空文件、解码/回编码不能严格往返的文件、超过 64 MiB 的文件不转内容（大文件会提示跳过）。
+- 自动模式对很短或高度歧义的文本可能选择“不转换”，这是为了避免把正常文本改坏。此时用 `--content` 指定源编码，例如 `--content gb18030` 或 `--content euc-kr`。
+- CP1252 只在显式 `--content cp1252` 时使用，不会在自动模式中猜。
+
+### 压缩包
+
+1. 按扩展名和文件头特征识别压缩包；文档类 ZIP 结构（`.docx` 等）默认不进入内部，除非加 `--all-archives`。
+2. 解压到临时目录，递归修复目录名、文件名、普通文件内容和内层压缩包。
+3. 按原格式重打包：ZIP 会写入 UTF-8 文件名标志；7z、TAR、GZ、BZ2、XZ 保持原类型。
+4. 7-Zip 无法按原格式重打包的（如 WIM）或不能处理的，转为 `.zip`；只有成功后才删除原压缩包。
+5. 加密 ZIP（AES-256 / ZipCrypto）和 7z（含仅加密文件头和加密文件名）会保留加密方式；不支持的加密格式转换为 AES-256 ZIP。
+6. 所有压缩包共用同一个密码。密码错误或缺失时，对应压缩包保持原样并返回非零退出码；压缩包已加密时会提示需要密码。
+
+旧 ZIP/TAR 的非 UTF-8 文件名按 `--archive-codepage` 处理（默认 936）；现代 UTF-8 名字会保留。TAR 自动模式下优先尝试 UTF-8，出现替换字符、私用区字符或异常控制字符时再回退到指定代码页。
+
+### 安全与限制
+
+- 默认原地处理；不放心时始终先用 `-n`，或用 `-o` 让原文件保持不动。
+- `-p` 会把密码暴露在命令行/进程列表中，自动化场景建议用 `--password-file`；工具不会清空传入的密码文件。
+- 一次只能提供一个密码，不支持“每个压缩包不同密码”的批量场景；不支持交互式密码输入。
+- 不支持分卷压缩包、嵌套的符号链接、加密且需要硬件/特殊算法的压缩包；失败时会报错且不删除原压缩包。
+- 带数字签名/宏的 Office 等文档默认不进入内部；`--all-archives` 可能使内部签名失效，请谨慎使用。
+- 自动识别不是万能的：没有 BOM 的 UTF-16/32、非自描述的极短文本、某些短韩文可能与中文编码重叠而保持不转或判断错误；明确指定 `--content` 即可解决。
+
+## 常见问题
+
+### 转完后在 Windows 里仍显示乱码？
+
+从 1.0.1 起，默认输出 UTF-8 **带 BOM**。先确认：
+
+- 文件开头是否有 `EF BB BF`。旧版本产生的无 BOM UTF-8 文件，用 1.0.1 再运行一次就会补上 BOM。
+- 用记事本或 Windows PowerShell 5.1 的 `Get-Content`（不加 `-Encoding`）直接打开应能正常显示中文。传到 Linux 后 `file` 显示 UTF-8，且文件开头多出不可见的 BOM 字节是正常的。
+- `cmd.exe` 的 `type` 等只按控制台代码页输出、不识别 BOM 的旧工具仍可能显示乱码；请改用 Windows Terminal、PowerShell 7，或在该工具中把编码设为 UTF-8（`chcp 65001`）。
+- 如果显式用了 `--no-bom`，Windows 旧式默认读取器可能仍不会自动按 UTF-8 读取；去掉 `--no-bom` 后重新运行即可。
+
+### 文件不是只读，却提示“拒绝访问 (5)”或“无法在目标目录创建转码临时文件”
+
+先看程序本身是否带有低完整性标签（某些沙盒或代理工作区里的目录会带这种标签）：
+
+```powershell
+icacls .\w2lfix.exe
 ```
 
-## 功能
+如果输出中有 `Mandatory Label\Low Mandatory Level`，Windows 会禁止这个进程写入桌面、文档等普通目录。这不是编码或压缩包处理失败。任选一种方法：
 
-- **文件名**：修复 UTF-8 被误读为 CP1252/GBK、GBK 被误读为 CP1252 等乱码，并做 NFC 规范化；冲突时添加后缀。
-- **内容**：根据字节内容识别文本并转换，不依赖扩展名；二进制文件保持逐字节不变。
-- **压缩包**：递归解压、修复、重新打包；支持 ZIP、7Z、TAR、TAR.GZ、TAR.BZ2、TAR.XZ、单文件 GZ/BZ2/XZ 及 7-Zip 可读格式；不可原样重打包的格式转为 ZIP。ZIP/7z 的加密可保留。
-- **安全**：默认原地处理；建议先 `-n` 预览，或用 `-o` 保留一份原件。
+1. 把整个 `winlinux-fix` 文件夹复制或解压到普通目录（如 `C:\Tools\winlinux-fix`）再运行；只复制 `w2lfix.exe` 而不带同目录的 `7z.exe`、`7z.dll` 将无法处理压缩包。
+2. 把这个解压目录的标签改成普通级别：`icacls .\winlinux-fix /setintegritylevel "(OI)(CI)M"`，然后再运行。
+3. 使用 `-o D:\可写目录` 把修复结果写到普通目录，原文件保持不动。
 
-源码使用 C++17 与 Win32 API，压缩包处理由同目录的 7-Zip 26.00 完成（许可见 `7-Zip-License.txt`）。
+程序以低完整性运行时会在开始处打印提示；遇到错误 5 时也会在错误信息中给出同样的处理建议。
+
+## 从源码构建
+
+需要 Windows x64 和 MSYS2 UCRT64 的 `g++`（C++17；本版本用 GCC 16.2.0 构建）。Windows 自带运行库不满足时也不需要额外 DLL：可执行文件静态链接了 GCC 运行库。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1
+# 或指定编译器
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -Compiler C:\msys64\ucrt64\bin\g++.exe
+```
+
+脚本会以 `-std=c++17 -O2 -Wall -Wextra -Werror -municode -static` 编译 `src/main.cpp`、`src/fixer.cpp`、`src/encoding.cpp`，生成 `w2lfix.exe`。
+
+### 测试
+
+```powershell
+python tests\run_tests.py                 # 全部测试（需要 Python 3.9+）
+python tests\run_tests.py formats         # 只跑某组
+```
+
+测试会在 `tests/work` 下重新创建自己的临时夹具，结束后可以删除该目录。覆盖：CLI 参数、默认 BOM 与 `--no-bom`、Windows PowerShell 5.1 / .NET 默认读取、原地/输出/预览、文件名修复、只读与时间戳、旧 ZIP/嵌套 ZIP、各压缩格式（7z、ZIP、TAR 及 GZ/BZ2/XZ、单文件流）、WIM→ZIP、AES/ZipCrypto/7z 加密与错误密码安全等。
+
+### 韩文识别表的再生成（可选）
+
+`src/korean_frequency_data.inc` 已随源码提供，运行时不需要 Python。若想重新生成：
+
+```powershell
+python -m pip install wordfreq
+python tools\gen_korean_data.py --check
+python tools\gen_korean_data.py
+```
+
+## 第三方组件
+
+- 压缩包处理使用 [7-Zip](https://www.7-zip.org/) 26.00，许可证见同目录的 `7-Zip-License.txt`。
+- 韩文音节/双音节频率表由可选的 `wordfreq` 在构建期生成，只把统计结果内嵌进程序，运行时不依赖它。

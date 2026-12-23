@@ -10,9 +10,32 @@
 
 namespace {
 
-const wchar_t* kVersionText = L"w2lfix 1.0.0\n";
+const wchar_t* kVersionText = L"w2lfix 1.0.1\n";
 
-const wchar_t* kHelpText = LR"HELP(w2lfix 1.0.0 — Windows → Linux 文件名与文本乱码修复工具
+bool isLowIntegrityProcess() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    DWORD needed = 0;
+    GetTokenInformation(token, TokenIntegrityLevel, nullptr, 0, &needed);
+    bool low = false;
+    if (needed > 0) {
+        std::vector<unsigned char> buffer(needed);
+        if (GetTokenInformation(token, TokenIntegrityLevel, buffer.data(), needed, &needed)) {
+            auto* label = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(buffer.data());
+            if (label->Label.Sid) {
+                DWORD count = *GetSidSubAuthorityCount(label->Label.Sid);
+                if (count > 0) {
+                    DWORD rid = *GetSidSubAuthority(label->Label.Sid, count - 1);
+                    low = rid < SECURITY_MANDATORY_MEDIUM_RID;
+                }
+            }
+        }
+    }
+    CloseHandle(token);
+    return low;
+}
+
+const wchar_t* kHelpText = LR"HELP(w2lfix 1.0.1 — Windows → Linux 文件名与文本乱码修复工具
 
 用法:
   w2lfix [选项] <文件或文件夹> [更多路径...]
@@ -25,6 +48,8 @@ const wchar_t* kHelpText = LR"HELP(w2lfix 1.0.0 — Windows → Linux 文件名�
       --content <编码>        文本转码: auto（默认）、gb18030、big5、shift_jis、
                               euc-kr、cp1252、off
       --no-content            不转文本内容（只修文件名和压缩包）
+      --bom                   输出 UTF-8 时写入 BOM（默认；Windows 自动识别）
+      --no-bom                输出 UTF-8 时不写 BOM（适合只给 Linux 工具读取的文本）
       --no-name-fix           不修文件名，也不做 Unicode NFC 规范化
       --all-archives          把 ZIP 结构的文档也当压缩包（如 .docx/.xlsx/.jar）
       --archive-codepage <n>  旧压缩包/旧 ZIP 文件名的代码页，默认 936；0=自动
@@ -36,9 +61,11 @@ const wchar_t* kHelpText = LR"HELP(w2lfix 1.0.0 — Windows → Linux 文件名�
 
 默认行为:
   文本: 无 BOM 的 GB18030/GBK、Big5、Shift_JIS、EUC-KR 文本在可严格往返时
-        转为 UTF-8；已带 UTF-8 BOM 的文本去掉 BOM，统一为无 BOM 的 UTF-8；
-        UTF-16/32 带 BOM 的文本也转为 UTF-8。二进制文件（含 NUL 等控制字节）
-        保持逐字节不变。安全第一：识别不准时不会乱猜。可用 --content 强制指定源编码。
+        转为 UTF-8；UTF-16/32 带 BOM 的文本也转为 UTF-8。默认给文本加
+        UTF-8 BOM，让 Windows 记事本和旧版 PowerShell 自动按 UTF-8 读取，
+        无需手动选编码；已有 BOM 的合法 UTF-8 文本不再改写。二进制文件
+        （含 NUL 等控制字节）保持逐字节不变。--no-bom 可关闭 BOM。
+        安全第一：识别不准时不会乱猜。可用 --content 强制指定源编码。
   文件名: 修复 UTF-8 被误读为 CP1252/GBK、GBK 被误读为 CP1252 等典型乱码，
         并做 Unicode NFC 规范化；正常名字不被改动，冲突时加 " (fixed)"。
   压缩包: 自动识别 ZIP/7Z/RAR/TAR/GZ/BZ2/XZ 等；解压 → 递归处理 → 重压。
@@ -269,6 +296,10 @@ int wmain(int argc, wchar_t** argv) {
                 if (noValue()) opt.allArchives = true;
             } else if (name == L"--no-content") {
                 if (noValue()) opt.contentMode = TextEncoding::Off;
+            } else if (name == L"--bom") {
+                if (noValue()) opt.addUtf8Bom = true;
+            } else if (name == L"--no-bom") {
+                if (noValue()) opt.addUtf8Bom = false;
             } else if (name == L"--content") {
                 std::wstring v;
                 if (!needValue(name, i, argv[i], inlineVal, value, v)) break;
@@ -409,6 +440,12 @@ int wmain(int argc, wchar_t** argv) {
         std::wstring full(modulePath.data(), n);
         size_t slash = full.find_last_of(L"\\/");
         if (slash != std::wstring::npos) exeDir = full.substr(0, slash);
+    }
+
+    if (!opt.quiet && isLowIntegrityProcess()) {
+        writeStderr(L"[提示] w2lfix.exe 正以低完整性级别运行，通常是因为它直接位于沙盒或受限目录。\n"
+                    L"       写入桌面、文档等普通目录可能被 Windows 拒绝（错误 5）。\n"
+                    L"       请把整个 w2lfix 文件夹复制到普通目录后重试，或用 -o 指定可写输出目录。\n");
     }
 
     Fixer fixer(opt, exeDir);
